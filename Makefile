@@ -11,7 +11,7 @@ SRC      := c/fwdiag.c
 
 PYTHON   ?= python3
 
-.PHONY: all build clean check test run api verify
+.PHONY: all build clean check check-matrix check-seek test run api verify
 
 all: build
 
@@ -23,15 +23,22 @@ $(BIN): $(SRC)
 	@file $@
 	@$@ version
 
-# 直接跑三场景验收矩阵 (不启动 HTTP 服务)
-check: $(BIN)
+# 旧交班接口: 规范三场景矩阵 (不启动 HTTP)
+check-matrix: $(BIN)
 	$(PYTHON) scripts/check_matrix.py --start-slot 5 --move-ms 250
 
-# Python 集成测试 (会真实拉起 ELF 进程)
+# 新多步寻槽撤单/改选矩阵 (5 规范场景 + 同槽; 5 起步/单步 250/撤单 80)
+check-seek: $(BIN)
+	$(PYTHON) scripts/check_seek_matrix.py
+
+# 同时验收原交班接口与新增撤单/改选 API
+check: check-matrix check-seek
+
+# Python 集成测试 (会真实拉起 ELF 进程; 含 test_matrix + test_seek)
 test: $(BIN)
 	$(PYTHON) -m unittest discover -s tests -v
 
-# 一键端到端自检: 编译 + 矩阵 + 起 API + HTTP 验收
+# 一键端到端自检: 编译 + 新旧矩阵 + 全部测试 + 起 API + HTTP 验收
 verify: $(BIN)
 	bash scripts/verify.sh
 

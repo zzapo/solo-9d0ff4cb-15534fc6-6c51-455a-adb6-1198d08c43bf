@@ -40,6 +40,13 @@ from .runner import (
     run_single_trial,
     utc_now_iso,
 )
+from .seek import (
+    CANCEL_DIRECT,
+    CANCEL_ESCORT,
+    normalize_cancel_mode,
+    run_seek_case,
+    run_seek_matrix,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML = STATIC_DIR / "index.html"
@@ -177,6 +184,26 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if method != "POST":
                     return self.send_error_json(405, "Use POST /api/v1/trials")
                 return self.handle_single_trial()
+            if path in (
+                f"{API_PREFIX}/seek/acceptance", "/api/seek/acceptance",
+                f"{API_PREFIX}/seek-matrix", "/api/seek-matrix",
+                f"{API_PREFIX}/seek-cancel/acceptance",
+                "/api/seek-cancel/acceptance",
+                f"{API_PREFIX}/cancel/acceptance", "/api/cancel/acceptance",
+                f"{API_PREFIX}/cancel-matrix", "/api/cancel-matrix",
+            ):
+                return self.handle_seek_acceptance()
+            if path in (
+                f"{API_PREFIX}/seek", "/api/seek",
+                f"{API_PREFIX}/seek-cancel", "/api/seek-cancel",
+                f"{API_PREFIX}/cancel-seek", "/api/cancel-seek",
+                f"{API_PREFIX}/cancel", "/api/cancel",
+            ):
+                if method != "POST":
+                    return self.send_error_json(
+                        405, "Use POST /api/v1/seek (多步寻槽撤单/改选)"
+                    )
+                return self.handle_seek_case()
             if path in (f"{API_PREFIX}/jobs", "/api/jobs"):
                 return self.handle_jobs_collection(method)
             if path.startswith(f"{API_PREFIX}/jobs/") or path.startswith("/api/jobs/"):
@@ -241,6 +268,46 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "wait": "接班驱动等轮到位后再应答 (同步终态)。",
                 "poll": "接班驱动先报 rotating, 客户端稍后查询终态 (异步任务)。",
             },
+            "seek_cancel_api": {
+                "description_zh": (
+                    "多步寻槽逐槽向前连进; 每轮真实拉起台架 bench 与常驻控轮 "
+                    "ctrl 两个 Linux ELF 进程。支持 80ms 直撤 (pthread_cancel "
+                    "打断共享到位条件等待 -> state 锁 trylock 报 EBUSY=16、"
+                    "控轮线程数回落、过单步时长仍停原槽) 与护航撤单 (在途步到位前"
+                    "返回且锁报 0, 走完已收单步即停), 以及撤单返回后同一 ctrl 进程"
+                    "即刻接手的改选槽 (从在途步落点向前算步, 同落点不补发)。"
+                ),
+                "canonical": {
+                    "start_slot": 5, "target_slot": 3, "step_ms": 250,
+                    "cancel_at_ms": 80,
+                    "matrix": [
+                        {"case": "seek-no-cancel", "final_slot": 3,
+                         "received": 4, "completed": 4, "lock": 0},
+                        {"case": "cancel-direct", "final_slot": 5,
+                         "received": 1, "completed": 0, "lock": 16,
+                         "lock_name": "EBUSY"},
+                        {"case": "cancel-escort", "final_slot": 0,
+                         "received": 1, "completed": 1, "lock": 0},
+                        {"case": "escort-reselect-same", "reselect_slot": 0,
+                         "final_slot": 0, "received": 1, "completed": 1, "lock": 0},
+                        {"case": "escort-reselect-change", "reselect_slot": 2,
+                         "final_slot": 2, "received": 3, "completed": 3, "lock": 0},
+                    ],
+                },
+                "cancel_modes": {
+                    "direct": "直撤: 取消等待共享到位条件的控轮线程, 锁 EBUSY",
+                    "escort": "护航: 走完在途步后停止, 可携带 reselect_slot 改选",
+                },
+                "return_fields": [
+                    "pids.bench / pids.controller (两 PID)",
+                    "cancel.phase / cancel.slot (撤单时相位与槽号)",
+                    "cancel.threads_before / thread_count / threads_after (线程数)",
+                    "lock_result / lock_result_name (共享状态锁 trylock 结果)",
+                    "final_slot (终槽)",
+                    "bench_received (实收)",
+                    "bench_completed (完成数)",
+                ],
+            },
             "endpoints": [
                 {"method": "GET", "path": "/healthz"},
                 {"method": "GET", "path": "/api/v1/info"},
@@ -252,6 +319,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {"method": "POST", "path": "/api/v1/trials",
                  "body": '{"scenario":"exit-after-receive","start_slot":5,'
                          '"move_ms":600,"answer_mode":"wait|poll"}'},
+                {"method": "GET", "path": "/api/v1/seek/acceptance",
+                 "note": "多步寻槽撤单/改选规范五场景 (+同槽) 一键矩阵"},
+                {"method": "POST", "path": "/api/v1/seek",
+                 "body": '{"start_slot":5,"target_slot":3,"step_ms":250,'
+                         '"cancel_at_ms":80,"cancel_mode":"direct|escort",'
+                         '"reselect_slot":2}'},
                 {"method": "POST", "path": "/api/v1/jobs",
                  "body": '{"scenario":"exit-after-receive","start_slot":5,'
                          '"move_ms":700}'},
@@ -328,6 +401,108 @@ class ApiHandler(BaseHTTPRequestHandler):
         )
         self.send_json({"ok": trial["passed"], "trial": trial},
                        status=200 if trial["passed"] else 500)
+
+    # ---------- 多步寻槽撤单 / 改选 (v2) ----------
+
+    def handle_seek_acceptance(self) -> None:
+        params = self.query()
+        start_slot = self._as_int(params, "start_slot", 5, 0, 127)
+        target_slot = self._as_int(params, "target_slot", 3, 0, 127)
+        slots = self._as_int(params, "slots", SLOTS, 2, 128)
+        step_ms = self._as_int(params, "step_ms", 250, 20, 60000)
+        cancel_at_ms = self._as_int(params, "cancel_at_ms", 80, 0, 60000)
+        include_same = str(params.get("same_slot", "1")).lower() not in (
+            "0", "false", "no", "off"
+        )
+        report = run_seek_matrix(
+            start_slot=start_slot,
+            target_slot=target_slot,
+            slots=slots,
+            step_ms=step_ms,
+            cancel_at_ms=cancel_at_ms,
+            include_same_slot=include_same,
+        )
+        self.send_json({
+            "ok": report["acceptance"]["all_passed"],
+            "verdict": report["acceptance"]["verdict"],
+            "generated_at": report["generated_at"],
+            "parameters": report["parameters"],
+            "spec": report["spec"],
+            "results": report["acceptance"]["rows"],
+            "summary": report["summary"],
+            "cases": report["cases"],
+        }, status=200 if report["acceptance"]["all_passed"] else 500)
+
+    def handle_seek_case(self) -> None:
+        params = self.merged_params()
+        start_slot = self._as_int(params, "start_slot", 5, 0, 127)
+        target_slot = self._as_int(params, "target_slot", 3, 0, 127)
+        slots = self._as_int(params, "slots", SLOTS, 2, 128)
+        step_ms = self._as_int(params, "step_ms", 250, 20, 60000)
+
+        cancel_mode = normalize_cancel_mode(
+            params.get("cancel_mode") or params.get("mode") or params.get("cancel")
+        )
+        cancel_at_ms: int | None = None
+        raw_cancel_at = params.get("cancel_at_ms", params.get("cancel_at"))
+        if raw_cancel_at not in (None, ""):
+            try:
+                cancel_at_ms = int(raw_cancel_at)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"参数 cancel_at_ms 必须是整数, 得到 {raw_cancel_at!r}"
+                ) from exc
+            if not (0 <= cancel_at_ms <= 60000):
+                raise ValueError("cancel_at_ms 必须在 0..60000 之间")
+        if cancel_mode is not None and cancel_at_ms is None:
+            cancel_at_ms = 80  # 规范撤单时刻
+        if cancel_at_ms is not None and cancel_mode is None:
+            raise ValueError(
+                "提供 cancel_at_ms 时必须同时指定 cancel_mode="
+                "direct(直撤) 或 escort(护航)"
+            )
+        if cancel_mode is not None and cancel_at_ms is not None \
+                and cancel_at_ms >= step_ms:
+            raise ValueError(
+                f"撤单时刻 {cancel_at_ms}ms 必须早于单步时长 {step_ms}ms, "
+                "才能复现“第一个在途步到位前撤单”的语义"
+            )
+
+        reselect_slot: int | None = None
+        raw_rs = params.get("reselect_slot", params.get("reselect"))
+        if raw_rs not in (None, ""):
+            try:
+                reselect_slot = int(raw_rs)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"参数 reselect_slot 必须是整数槽号, 得到 {raw_rs!r}"
+                ) from exc
+            if not (0 <= reselect_slot < slots):
+                raise ValueError(f"reselect_slot 必须在 0..{slots - 1} 之间")
+        if cancel_mode is None and reselect_slot is not None:
+            raise ValueError("reselect_slot 只能与 cancel_mode=escort 撤单一起使用")
+        if cancel_mode == CANCEL_DIRECT and reselect_slot is not None:
+            raise ValueError("直撤 (direct) 不支持改选; 改选请用 cancel_mode=escort")
+        if target_slot < 0 or target_slot >= slots:
+            raise ValueError(f"target_slot 必须在 0..{slots - 1} 之间")
+
+        result = run_seek_case(
+            case_id=params.get("case_id") or "api-seek-case",
+            label_zh=params.get("label_zh") or "API 多步寻槽撤单/改选",
+            start_slot=start_slot,
+            target_slot=target_slot,
+            slots=slots,
+            step_ms=step_ms,
+            cancel_at_ms=cancel_at_ms,
+            cancel_mode=cancel_mode,
+            reselect_slot=reselect_slot,
+        )
+        self.send_json({
+            "ok": result["passed"],
+            "case_id": result["case_id"],
+            "seek": result,
+            "result": result,
+        }, status=200 if result["passed"] else 500)
 
     def handle_jobs_collection(self, method: str) -> None:
         if method == "GET":

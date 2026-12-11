@@ -34,3 +34,34 @@ curl -s "$BASE/api/v1/jobs/$JID" | python3 -m json.tool
 echo "### 或长等终态"
 curl -s -X POST "$BASE/api/v1/jobs/$JID/wait" -H 'Content-Type: application/json' \
   -d '{"timeout_ms":10000}' | python3 -m json.tool
+
+echo "### 多步寻槽撤单/改选规范矩阵 (5 起步 / 寻 3 / 单步 250 / 80ms 撤单)"
+curl -s "$BASE/api/v1/seek/acceptance" | python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+print("verdict:", r["verdict"])
+for x in r["results"]:
+    print("  %-28s lock=%2s(%s) final=%s recv=%s comp=%s threads=%s->%s pids=%s/%s passed=%s" % (
+        x["case"], x["lock_result"], x["lock_result_name"], x["final_slot"],
+        x["bench_received"], x["bench_completed"], x["threads_before"],
+        x["threads_after"], x["bench_pid"], x["controller_pid"], x["passed"]))'
+
+echo "### 单场景: 80ms 直撤 (EBUSY / 停 5 / 收 1 完 0 / 线程 2->1)"
+curl -s -X POST "$BASE/api/v1/seek" -H 'Content-Type: application/json' \
+  -d '{"start_slot":5,"target_slot":3,"step_ms":250,"cancel_at_ms":80,"cancel_mode":"direct"}' \
+  | python3 -m json.tool
+
+echo "### 单场景: 80ms 护航改选 2 (从落点 0 向前 2 步 -> 停 2 / 收 3 完 3)"
+curl -s -X POST "$BASE/api/v1/seek-cancel" -H 'Content-Type: application/json' \
+  -d '{"start_slot":5,"target_slot":3,"step_ms":250,"cancel_at_ms":80,
+       "cancel_mode":"escort","reselect_slot":2}' | python3 -m json.tool
+
+echo "### 单场景: 80ms 护航改选 0 (同落点不补发 -> 停 0 / 收 1 完 1)"
+curl -s -X POST "$BASE/api/v1/seek" -H 'Content-Type: application/json' \
+  -d '{"cancel_at_ms":80,"cancel_mode":"escort","reselect_slot":0}' \
+  | python3 -m json.tool
+
+echo "### 同槽不发令 (5 -> 5)"
+curl -s -X POST "$BASE/api/v1/seek" -H 'Content-Type: application/json' \
+  -d '{"start_slot":5,"target_slot":5,"step_ms":250}' \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin)["seek"]; print("final=",r["final_slot"],"recv=",r["bench_received"],"comp=",r["bench_completed"],"passed=",r["passed"])'

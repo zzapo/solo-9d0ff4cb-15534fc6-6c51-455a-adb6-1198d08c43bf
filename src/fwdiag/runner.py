@@ -158,12 +158,18 @@ def run_json_cmd(argv: list[str], timeout: float = 10.0) -> dict[str, Any]:
 
 
 class JsonLineProcess:
-    """长期运行的 fwdiag 子进程: 后台线程逐行读 JSON 事件。"""
+    """长期运行的 fwdiag 子进程: 后台线程逐行读 JSON 事件。
 
-    def __init__(self, argv: list[str], role: str):
+    stdin_pipe=True 时保留 stdin 管道, 可用 send_json() 向常驻控轮
+    (`fwdiag ctrl`) 发送单行 JSON 控制指令 (seek/cancel/shutdown)。
+    """
+
+    def __init__(self, argv: list[str], role: str, stdin_pipe: bool = False):
         self.argv = [str(a) for a in argv]
         self.role = role
+        self.stdin_pipe = stdin_pipe
         self.proc: subprocess.Popen[str] | None = None
+        self.stdin: Any = None
         self._lines: list[dict[str, Any]] = []
         self._raw_lines: list[str] = []
         self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
@@ -177,7 +183,7 @@ class JsonLineProcess:
         try:
             self.proc = subprocess.Popen(
                 self.argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if self.stdin_pipe else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -186,6 +192,7 @@ class JsonLineProcess:
             )
         except FileNotFoundError as exc:
             raise FwdiagError(f"找不到 ELF: {self.argv[0]}; 请先 make build") from exc
+        self.stdin = self.proc.stdin
         self.started_monotonic = time.monotonic()
         self._stdout_thread = threading.Thread(
             target=self._read_stdout, name=f"fwdiag-{self.role}-stdout", daemon=True
@@ -221,6 +228,20 @@ class JsonLineProcess:
     @property
     def pid(self) -> int | None:
         return self.proc.pid if self.proc else None
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        """向进程 stdin 写一行 JSON (仅 stdin_pipe=True 的进程)。"""
+        if self.proc is None or self.proc.stdin is None:
+            raise FwdiagError(f"{self.role} 未启用 stdin 控制通道")
+        self.proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def close_stdin(self) -> None:
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
 
     def poll(self) -> int | None:
         return self.proc.poll() if self.proc else None
@@ -293,6 +314,7 @@ class JsonLineProcess:
 
     def close_pipes(self) -> None:
         """回收读线程并关闭 Python 侧管道, 避免 fd / ResourceWarning 泄漏。"""
+        self.close_stdin()
         if self._stdout_thread is not None and self._stdout_thread.is_alive():
             self._stdout_thread.join(timeout=1.0)
         if self._stderr_thread is not None and self._stderr_thread.is_alive():
@@ -794,3 +816,24 @@ def run_matrix(
             ) and len(received_counts) == 3,
         },
     }
+
+
+# v2 多步寻槽撤单/改选 API 的懒加载重导出:
+# 支持 `from fwdiag.runner import run_seek_matrix` 而不产生循环导入。
+_SEEK_LAZY_NAMES = {
+    "SeekCaseRun",
+    "build_seek_matrix_specs",
+    "normalize_cancel_mode",
+    "run_seek_case",
+    "run_seek_matrix",
+    "run_cancel_case",
+    "run_cancel_matrix",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SEEK_LAZY_NAMES:
+        from . import seek as _seek
+
+        return getattr(_seek, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

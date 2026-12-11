@@ -34,6 +34,7 @@
   .rot { background:rgba(251,191,36,.15); color:var(--warn); }
   .lock0 { color:var(--ok); font-weight:700; }
   .lock130 { color:var(--warn); font-weight:700; }
+  .lock16 { color:#fb923c; font-weight:700; }
   pre { background:#0b1120; border:1px solid var(--line); border-radius:8px; padding:12px;
         overflow:auto; max-height:420px; font-size:12px; color:#cdd8f0; }
   .muted { color:var(--muted); font-size:12px; }
@@ -65,9 +66,37 @@
     <div id="acceptTable"></div>
   </section>
 
+  <section class="card">
+    <h2>② 多步寻槽 · 撤单（直撤 / 护航）· 改选 API
+      <span class="muted" style="font-weight:400">每轮真实起台架 bench 与常驻控轮 ctrl 两个 Linux ELF 进程，结束回收</span>
+    </h2>
+    <div class="row">
+      <button id="btnSeekAcc">运行规范矩阵 GET /api/v1/seek/acceptance（5 起步·寻 3·步 250·撤 80）</button>
+      <span id="seekVerdict" class="muted"></span>
+    </div>
+    <div id="seekTable"></div>
+    <div class="row" style="margin-top:14px">
+      <label>起始槽 <input id="seekStart" type="number" value="5" min="0" max="5" style="width:72px"></label>
+      <label>目标槽 <input id="seekTarget" type="number" value="3" min="0" max="5" style="width:72px"></label>
+      <label>单步 ms <input id="seekStep" type="number" value="250" min="20" style="width:92px"></label>
+      <label>撤单 ms <input id="seekCancelAt" type="number" value="80" min="0" style="width:82px"></label>
+      <select id="seekMode">
+        <option value="">不撤单（连续寻槽）</option>
+        <option value="direct">直撤 direct · 线程取消 / EBUSY</option>
+        <option value="escort" selected>护航 escort · 走完在途步</option>
+      </select>
+      <label>改选槽 <input id="seekReselect" type="number" placeholder="可空" min="0" max="5" style="width:82px"></label>
+      <button id="btnSeekRun" class="secondary">POST /api/v1/seek 单场景</button>
+    </div>
+    <p class="muted" style="margin:10px 0 0">
+      规范结论：不撤寻 3 → 停 3 收 4 完 4；80ms 直撤 → 锁 <b class="lock16">EBUSY</b>、线程 2→1、停 5 收 1 完 0；
+      80ms 护航 → 锁 0、停 0 收 1 完 1；护航改选 0 同落点不补发仍 0/1/1；改选 2 自落点向前 2 步 → 停 2 收 3 完 3。
+    </p>
+  </section>
+
   <section class="grid2">
     <div class="card">
-      <h2>② 异步回答：先报转动中，稍后查询终态</h2>
+      <h2>③ 异步回答：先报转动中，稍后查询终态</h2>
       <div class="row">
         <select id="jobScenario">
           <option value="normal">normal · 正常交班（锁返回 0）</option>
@@ -82,7 +111,7 @@
       <div id="jobStats"></div>
     </div>
     <div class="card">
-      <h2>③ 原始响应</h2>
+      <h2>④ 原始响应</h2>
       <pre id="raw">（响应将显示在这里）</pre>
     </div>
   </section>
@@ -94,6 +123,8 @@
       <code>GET /api/v1/acceptance</code> ·
       <code>GET|POST /api/v1/matrix</code> ·
       <code>POST /api/v1/trials</code> ·
+      <code>GET /api/v1/seek/acceptance</code> ·
+      <code>POST /api/v1/seek</code>（<code>cancel_mode=direct|escort</code>、<code>reselect_slot</code>）·
       <code>POST /api/v1/jobs</code> ·
       <code>GET /api/v1/jobs/&lt;id&gt;</code> ·
       <code>POST /api/v1/jobs/&lt;id&gt;/wait</code>
@@ -205,6 +236,85 @@ async function waitJob(){
 }
 $('btnAccept').addEventListener('click', runAcceptance);
 $('btnMatrix').addEventListener('click', runMatrix);
+
+/* ---------- ② 多步寻槽撤单/改选 ---------- */
+function seekLockCell(v, name){
+  const cls = v === 0 ? 'lock0' : (v === 16 ? 'lock16' : (v === 130 ? 'lock130' : ''));
+  return `<span class="${cls}">${v}${name ? ' ('+name+')' : ''}</span>`;
+}
+function renderSeekMatrix(data){
+  const rows = data.results || [];
+  const verdict = $('seekVerdict');
+  verdict.innerHTML = data.verdict === 'PASS'
+    ? '<span class="pill pass">规范矩阵 PASS · 五场景数字逐字命中</span>'
+    : '<span class="pill fail">矩阵 FAIL</span>';
+  let html = `<table><thead><tr>
+    <th>场景</th><th>两 PID（台架/控轮）</th><th>撤单相位/槽</th><th>控轮线程 前→后</th>
+    <th>共享锁</th><th>终槽</th><th>实收</th><th>完成</th><th>判定</th>
+  </tr></thead><tbody>`;
+  for (const r of rows){
+    const ps = `${r.bench_pid ?? '—'} / ${r.controller_pid ?? '—'}`;
+    const phaseSlot = r.cancel_phase ? `${r.cancel_phase} / <b>${r.cancel_slot}</b>` : '—';
+    const thr = (r.threads_before != null) ? `${r.threads_before} → ${r.threads_after}` : '—';
+    html += `<tr>
+      <td class="wrap">${r.title_zh}<br><span class="muted">${r.case}</span></td>
+      <td>${ps}</td>
+      <td>${phaseSlot}</td>
+      <td>${thr}</td>
+      <td>${seekLockCell(r.lock_result, r.lock_result_name)}</td>
+      <td><b>${r.final_slot}</b></td>
+      <td>${r.bench_received}</td>
+      <td>${r.bench_completed}</td>
+      <td>${r.passed ? '<span class="pill pass">PASS</span>' : '<span class="pill fail">FAIL</span>'}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  $('seekTable').innerHTML = html;
+}
+async function runSeekAcceptance(){
+  const btn = $('btnSeekAcc'); btn.disabled = true; btn.textContent = '运行中（约 9 秒）…';
+  try {
+    const resp = await fetch('/api/v1/seek/acceptance');
+    const data = await resp.json();
+    renderSeekMatrix(data); showRaw(data);
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = '运行规范矩阵 GET /api/v1/seek/acceptance（5 起步·寻 3·步 250·撤 80）'; }
+}
+async function runSeekCase(){
+  const btn = $('btnSeekRun'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const payload = {
+      start_slot: Number($('seekStart').value),
+      target_slot: Number($('seekTarget').value),
+      step_ms: Number($('seekStep').value),
+    };
+    const mode = $('seekMode').value;
+    if (mode){
+      payload.cancel_mode = mode;
+      payload.cancel_at_ms = Number($('seekCancelAt').value);
+      const rs = $('seekReselect').value;
+      if (rs !== '') payload.reselect_slot = Number(rs);
+    }
+    const resp = await fetch('/api/v1/seek', { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    const data = await resp.json();
+    showRaw(data);
+    if (data.seek) renderSeekMatrix({verdict: data.seek.passed ? 'PASS' : 'FAIL',
+      results: [{
+        case: data.seek.case_id, title_zh: data.seek.title_zh,
+        bench_pid: data.seek.bench_pid, controller_pid: data.seek.controller_pid,
+        cancel_phase: data.seek.cancel_phase, cancel_slot: data.seek.cancel_slot,
+        threads_before: data.seek.cancel ? data.seek.cancel.threads_before : null,
+        threads_after: data.seek.cancel ? data.seek.cancel.threads_after : null,
+        lock_result: data.seek.lock_result, lock_result_name: data.seek.lock_result_name,
+        final_slot: data.seek.final_slot, bench_received: data.seek.bench_received,
+        bench_completed: data.seek.bench_completed, passed: data.seek.passed,
+      }]});
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = 'POST /api/v1/seek 单场景'; }
+}
+$('btnSeekAcc').addEventListener('click', runSeekAcceptance);
+$('btnSeekRun').addEventListener('click', runSeekCase);
 $('btnJob').addEventListener('click', createJob);
 $('btnPoll').addEventListener('click', pollJob);
 $('btnWait').addEventListener('click', waitJob);
